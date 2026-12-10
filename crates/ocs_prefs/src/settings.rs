@@ -419,6 +419,10 @@ pub struct UserSettings {
     pub crop_surface_target: u8,
     /// The Traverse Editor's and Traverse Adjustment's settings.
     pub traverse: crate::modules::civil::traverse::Prefs,
+    /// SURVEYGEOID: the geoid grid file (.ggf or .gtx), or a folder of
+    /// them, the Survey Data panel recomputes heights with; empty: the
+    /// folder Trimble software keeps its grids in.
+    pub survey_geoid: String,
     /// HYPERLINKOPTIONS: the hyperlink cursor, tooltip and shortcut menu.
     pub hyperlink_options: bool,
     /// XDWGFADECTL: how much referenced drawings fade (-90..=90; negative is off).
@@ -1047,6 +1051,7 @@ impl Default for UserSettings {
             annotation_scale_prompt: true,
             crop_surface_target: 0,
             traverse: Default::default(),
+            survey_geoid: String::new(),
             hyperlink_options: true,
             xref_fade: 50,
             layer_lock_fade: 50,

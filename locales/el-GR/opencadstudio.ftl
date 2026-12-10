@@ -11197,6 +11197,15 @@ civil-cmd =
     .surveydata-edits-in = __ocs_fmt_0__ edits in __ocs_fmt_1__
     .surveydata-points-selected = __ocs_fmt_0__ of __ocs_fmt_1__ points selected in the drawing.
     .surveydata-points-moved = __ocs_fmt_0__ points moved.
+    .surveydata-geoid-grid = Geoid grid
+    .surveydata-geoid-grid-pick = Geoid grid...
+    .surveydata-geoid-grid-used = Geoid grid: __ocs_fmt_0__ (__ocs_fmt_1__)
+    .surveydata-geoid-filter = Geoid grids (*.ggf, *.gtx)
+    .surveydata-geoid-none = No geoid grid found for __ocs_fmt_0__: GNSS heights are checked as ellipsoidal heights (SURVEYGEOID sets one).
+    .surveydata-geoid-setting = SURVEYGEOID = __ocs_fmt_0__
+    .surveydata-geoid-unreadable = The geoid grid __ocs_fmt_0__ is not readable: __ocs_fmt_1__
+    .surveydata-geoid-not-used = The job's heights do not come from a geoid model.
+    .surveydata-geoid-prompt = Enter geoid grid file or folder (AUTO for Trimble's folder):
     .processlinework-prompt = PROCESSLINEWORK  Points to process [Group/Table/Output] <Group>:
     .processlinework-group-name = Point group name <_All Points>:
     .processlinework-table-name = Enter code table file name:

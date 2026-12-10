@@ -207,3 +207,50 @@ fn a_new_instrument_height_or_prism_constant_moves_the_shot_by_the_change() {
     let same = with_tweak(&job, &obs, "00000028", Tweak::default()).unwrap();
     assert_eq!((same.east, same.north, same.elevation), (e0, n0, Some(z0)));
 }
+
+#[test]
+fn with_its_geoid_grid_a_gnss_point_is_checked_on_its_elevation() {
+    use ocs_survey::geoid::GeoidGrid;
+    use ocs_survey::reduce::check_with;
+    let job = read(TEXT).unwrap();
+    let obs = read_observations(TEXT).unwrap();
+    // A flat grid round the job, 1° apart: the synthetic job's
+    // elevations were worked out with a separation of 42.000 m.
+    let flat = |n: f32| {
+        GeoidGrid::new(
+            "AUSGeoid2020",
+            (-28.0, 152.5),
+            (1.0, 1.0),
+            (2, 2),
+            vec![n; 4],
+        )
+        .unwrap()
+    };
+    let g1 = |c: &ocs_survey::reduce::Check| {
+        c.residuals
+            .iter()
+            .find(|r| r.gnss && r.point == "G1")
+            .and_then(|r| r.d_up)
+            .unwrap()
+    };
+    let right = check_with(&job, &obs, Some(&flat(42.0)));
+    assert!(g1(&right).abs() < 1e-4, "{}", g1(&right));
+    assert!(right.residuals.iter().all(|r| r.horizontal() < 1e-4));
+    // A separation 1 m too large puts G1 1 m too low.
+    let off = check_with(&job, &obs, Some(&flat(43.0)));
+    assert!((g1(&off) + 1.0).abs() < 1e-4, "{}", g1(&off));
+    // Heights adjusted by an inclined plane do not come from the grid
+    // alone: G1 is then checked on its ellipsoidal height.
+    let text = TEXT.replace(
+        "<Type>GeoidModel</Type>",
+        "<Type>GeoidModelAndInclinedPlane</Type>",
+    );
+    let (job, obs) = (read(&text).unwrap(), read_observations(&text).unwrap());
+    let plane = check_with(&job, &obs, Some(&flat(43.0)));
+    assert!(g1(&plane).abs() < 1e-4);
+    // The tree names the grid it used.
+    let job = read(TEXT).unwrap();
+    let obs = read_observations(TEXT).unwrap();
+    let tree = ocs_survey::tree::build_full(&job, &obs, &Default::default(), Some(&flat(42.0)));
+    assert_eq!(tree.geoid_grid.as_deref(), Some("AUSGeoid2020"));
+}

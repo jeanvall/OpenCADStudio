@@ -7,6 +7,10 @@
 //! Total Station Editor, go to the job's edits file beside it
 //! (`<file>.edits`) and move the COGO points reduced from the shots they
 //! change, all as one undo step.
+//!
+//! `SURVEYGEOID [file|folder|AUTO]` sets the geoid grid the panel
+//! recomputes heights with (see `ocs_survey::geoid`); by default the grid
+//! named by the job is looked for where Trimble software keeps its grids.
 
 use document::classes::civil as c3d;
 use document::types::Vector3;
@@ -107,7 +111,11 @@ impl OpenCADStudio {
             },
             Err(_) => Edits::default(),
         };
-        let info = file_info(&path, &job, &observations, &edits);
+        self.pick_survey_geoid(&observations);
+        let mut info = file_info(&path, &job, &observations, &edits);
+        if let Some(t) = &self.palettes.survey_data.geoid_text {
+            info.push((crate::t!("Geoid grid").into_owned(), t.clone()));
+        }
         let state = &mut self.palettes.survey_data;
         state.show_job(path, job, observations, edits);
         state.file_info = info;
@@ -205,6 +213,108 @@ impl OpenCADStudio {
             }
         }
         Task::none()
+    }
+
+    /// Finds and reads the geoid grid for the job of `obs`, when its
+    /// heights come from a geoid model: the SURVEYGEOID file, or the grid
+    /// named by the job in the SURVEYGEOID folder (by default Trimble's).
+    /// A grid read before is kept.
+    fn pick_survey_geoid(&mut self, obs: &ocs_survey::observations::Observations) {
+        let setting = self.prefs.survey_geoid.trim().to_string();
+        let state = &mut self.palettes.survey_data;
+        let cs = &obs.coordinate_system;
+        let name = match cs.geoid.as_deref() {
+            Some(n) if cs.vertical_adjustment.as_deref() == Some("GeoidModel") => n,
+            _ => {
+                state.geoid = None;
+                state.geoid_file = None;
+                state.geoid_text = None;
+                return;
+            }
+        };
+        let path = if setting.is_empty() {
+            ocs_survey::geoid::trimble_folder().and_then(|d| ocs_survey::geoid::find_in(&d, name))
+        } else {
+            let p = std::path::PathBuf::from(&setting);
+            if p.is_dir() {
+                ocs_survey::geoid::find_in(&p, name)
+            } else {
+                Some(p)
+            }
+        };
+        let Some(path) = path else {
+            state.geoid = None;
+            state.geoid_file = None;
+            state.geoid_text = Some(
+                crate::tf!(
+                    "No geoid grid found for {}: GNSS heights are checked as ellipsoidal heights (SURVEYGEOID sets one).",
+                    name
+                )
+                .into_owned(),
+            );
+            return;
+        };
+        if state.geoid_file.as_ref() != Some(&path) || state.geoid.is_none() {
+            match ocs_survey::geoid::read_file(&path) {
+                Ok(g) => {
+                    state.geoid = Some(std::sync::Arc::new(g));
+                    state.geoid_file = Some(path.clone());
+                }
+                Err(e) => {
+                    state.geoid = None;
+                    state.geoid_file = None;
+                    state.geoid_text = Some(
+                        crate::tf!("The geoid grid {} is not readable: {}", path.display(), e)
+                            .into_owned(),
+                    );
+                    return;
+                }
+            }
+        }
+        let grid = state
+            .geoid
+            .as_ref()
+            .map_or(String::new(), |g| g.name.clone());
+        let file = path
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        state.geoid_text = Some(crate::tf!("Geoid grid: {} ({})", grid, file).into_owned());
+    }
+
+    /// SURVEYGEOID: sets the geoid grid file or folder (AUTO: Trimble's
+    /// folder) and recomputes the job open in the panel with it.
+    pub(in crate::app) fn set_survey_geoid(&mut self, setting: &str) {
+        let setting = setting.trim().trim_matches('"');
+        self.prefs.survey_geoid = if setting.eq_ignore_ascii_case("AUTO") {
+            String::new()
+        } else {
+            setting.to_string()
+        };
+        self.save_config();
+        let Some(path) = self.palettes.survey_data.path.clone() else {
+            self.command_line.push_output(&crate::tf!(
+                "SURVEYGEOID = {}",
+                if self.prefs.survey_geoid.is_empty() {
+                    "AUTO"
+                } else {
+                    &self.prefs.survey_geoid
+                }
+            ));
+            return;
+        };
+        let (unfolded, selected) = (
+            self.palettes.survey_data.unfolded.clone(),
+            self.palettes.survey_data.selected.clone(),
+        );
+        if self.load_survey_data(&path.to_string_lossy()) {
+            let state = &mut self.palettes.survey_data;
+            state.unfolded = unfolded;
+            state.selected = selected;
+            let text = state.geoid_text.clone().unwrap_or_else(|| {
+                crate::t!("The job's heights do not come from a geoid model.").into_owned()
+            });
+            self.command_line.push_output(&text);
+        }
     }
 
     /// Opens the Total Station Editor over the foot of the drawing the first
@@ -431,6 +541,10 @@ impl OpenCADStudio {
             state.observations.as_ref().unwrap_or(&Default::default()),
             &state.edits,
         );
+        let mut info = info;
+        if let Some(t) = &self.palettes.survey_data.geoid_text {
+            info.push((crate::t!("Geoid grid").into_owned(), t.clone()));
+        }
         self.palettes.survey_data.file_info = info;
 
         if moves.is_empty() {
@@ -697,6 +811,56 @@ inventory::submit!(crate::command::CommandRegistration {
     names: &["SURVEYDATA"]
 });
 
+fn start_surveygeoid(
+    app: &mut OpenCADStudio,
+    command_text: &str,
+    i: usize,
+) -> Option<Task<Message>> {
+    let mut words = command_text.trim_start().splitn(2, char::is_whitespace);
+    let _verb = words.next();
+    match words.next().map(str::trim).filter(|w| !w.is_empty()) {
+        Some(setting) => {
+            app.set_survey_geoid(setting);
+            Some(Task::none())
+        }
+        None if !crate::sys::file_dia() => {
+            let command = crate::command::FreeTextValuePromptCommand::new(
+                "SURVEYGEOID",
+                "Enter geoid grid file or folder (AUTO for Trimble's folder):",
+            );
+            app.command_line.push_info(&command.prompt());
+            app.tabs[i].active_cmd = Some(Box::new(command));
+            Some(app.finish_dispatch(command_text))
+        }
+        None => {
+            let filters = vec![(
+                crate::t!("Geoid grids (*.ggf, *.gtx)").into_owned(),
+                vec!["ggf".to_string(), "gtx".to_string()],
+            )];
+            let title = crate::t!("Geoid grid").into_owned();
+            Some(Task::perform(
+                super::dgn_import::pick(title, filters),
+                |path| match path {
+                    Some(path) => Message::Command(format!("SURVEYGEOID \"{path}\"")),
+                    None => Message::Noop,
+                },
+            ))
+        }
+    }
+}
+
+inventory::submit!(crate::app::commands::AppCommandMatch {
+    matches: |cmd| cmd
+        .split_whitespace()
+        .next()
+        .is_some_and(|verb| verb.eq_ignore_ascii_case("SURVEYGEOID")),
+    start: start_surveygeoid,
+});
+
+inventory::submit!(crate::command::CommandRegistration {
+    names: &["SURVEYGEOID"]
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +1057,87 @@ mod tests {
         send(&mut app, SurveyDataMsg::CloseJob);
         assert!(app.palettes.survey_data.tree.is_none());
         assert!((z(&app, "T1") - t1).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 2 by 2 Trimble grid file round the synthetic job, `n` everywhere.
+    fn flat_ggf(name: &str, n: f32) -> Vec<u8> {
+        let mut b = vec![0u8; 146];
+        b[0] = 1;
+        b[2..15].copy_from_slice(b"TNL GRID FILE");
+        b[16..16 + name.len()].copy_from_slice(name.as_bytes());
+        for (k, v) in [-28.0f64, -27.0, 152.5, 153.5, 1.0, 1.0].iter().enumerate() {
+            b[0x30 + 8 * k..0x38 + 8 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        b[0x60..0x64].copy_from_slice(&2i32.to_le_bytes());
+        b[0x64..0x68].copy_from_slice(&2i32.to_le_bytes());
+        b[0x8e] = 2;
+        for _ in 0..4 {
+            b.extend(n.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn surveygeoid_sets_the_grid_the_job_is_recomputed_with() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let dir = std::env::temp_dir().join(format!("ocs_surveygeoid_{}", std::process::id()));
+        let grids = dir.join("grids");
+        std::fs::create_dir_all(&grids).unwrap();
+        let file = dir.join("synthetic.jxl");
+        std::fs::write(
+            &file,
+            include_str!("../../../crates/ocs_survey/tests/data/synthetic_raw.jxl"),
+        )
+        .unwrap();
+        std::fs::write(grids.join("other.ggf"), flat_ggf("EGM96", 0.0)).unwrap();
+        std::fs::write(grids.join("aus.ggf"), flat_ggf("AUSGeoid2020", 42.0)).unwrap();
+        let _ = app.update(Message::Command(format!(
+            "SURVEYDATA \"{}\"",
+            file.display()
+        )));
+
+        // A folder: the grid the job names is found in it by its header.
+        let _ = app.update(Message::Command(format!(
+            "SURVEYGEOID \"{}\"",
+            grids.display()
+        )));
+        let state = &app.palettes.survey_data;
+        assert_eq!(
+            state.geoid_text.as_deref(),
+            Some("Geoid grid: AUSGeoid2020 (aus.ggf)")
+        );
+        let tree = state.tree.as_ref().unwrap();
+        assert_eq!(tree.geoid_grid.as_deref(), Some("AUSGeoid2020"));
+        // G1 checked on its elevation: within 0.1 mm.
+        assert!(tree.worst().unwrap() < 1e-4);
+        assert!(state.file_info.iter().any(|(k, _)| k == "Geoid grid"));
+
+        // A file is used as it is; one that is not a grid says so.
+        let bad = dir.join("bad.ggf");
+        std::fs::write(&bad, b"not a grid").unwrap();
+        let _ = app.update(Message::Command(format!(
+            "SURVEYGEOID \"{}\"",
+            bad.display()
+        )));
+        let text = app.palettes.survey_data.geoid_text.clone().unwrap();
+        assert!(
+            text.starts_with("The geoid grid ") && text.ends_with("not a Trimble grid file"),
+            "{text}"
+        );
+        assert!(app
+            .palettes
+            .survey_data
+            .tree
+            .as_ref()
+            .unwrap()
+            .geoid_grid
+            .is_none());
+
+        // AUTO goes back to Trimble's folder.
+        let _ = app.update(Message::Command("SURVEYGEOID AUTO".into()));
+        assert!(app.prefs.survey_geoid.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

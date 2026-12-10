@@ -53,6 +53,11 @@ pub struct SurveyData {
     pub file_info: Vec<(String, String)>,
     /// The Total Station Editor.
     pub editor: crate::ui::window::ts_editor::TsEditor,
+    /// The geoid grid the heights are recomputed with, and its file.
+    pub geoid: Option<std::sync::Arc<ocs_survey::geoid::GeoidGrid>>,
+    pub geoid_file: Option<PathBuf>,
+    /// Which grid is used, or why none is (shown under the job's line).
+    pub geoid_text: Option<String>,
 }
 
 /// The key of the job's own row.
@@ -67,7 +72,7 @@ impl SurveyData {
         observations: Observations,
         edits: Edits,
     ) {
-        let tree = ocs_survey::tree::build_with(&job, &observations, &edits);
+        let tree = ocs_survey::tree::build_full(&job, &observations, &edits, self.geoid.as_deref());
         self.unfolded = tree.groups.iter().map(|g| g.key.clone()).collect();
         self.unfolded.insert(JOB_ROW.into());
         self.editor = Default::default();
@@ -84,7 +89,12 @@ impl SurveyData {
     /// Builds the tree again after an edit, keeping what is open.
     pub fn rebuild(&mut self) {
         if let (Some(job), Some(obs)) = (&self.job, &self.observations) {
-            self.tree = Some(ocs_survey::tree::build_with(job, obs, &self.edits));
+            self.tree = Some(ocs_survey::tree::build_full(
+                job,
+                obs,
+                &self.edits,
+                self.geoid.as_deref(),
+            ));
         }
     }
 
@@ -327,6 +337,10 @@ fn job_menu() -> Element<'static, Message> {
             crate::t!("Total Station Editor").into_owned(),
             msg(SurveyDataMsg::Editor),
         ),
+        Item::new(
+            crate::t!("Geoid grid...").into_owned(),
+            Message::Command("SURVEYGEOID".into()),
+        ),
         Item::Separator,
         Item::new(
             crate::t!("Expand all").into_owned(),
@@ -481,6 +495,9 @@ pub fn view<'a>(
             .into_owned(),
             true,
         ));
+    }
+    if let Some(geoid) = &state.geoid_text {
+        head = head.push(kit::value_text(geoid.clone(), true));
     }
     if let Some(note) = &state.note {
         head = head.push(kit::value_text(note.clone(), false));

@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 
 use crate::edits::Edits;
+use crate::geoid::GeoidGrid;
 use crate::model::{PointSource, SurveyJob};
 use crate::observations::{Measurement, Observation, Observations, TotalStationShot};
-use crate::reduce::{check, with_tweak, Residual, Tweak};
+use crate::reduce::{check_with, geoid_in_use, with_tweak, Residual, Tweak};
 
 /// What a row stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +156,8 @@ pub struct JobTree {
     pub not_checked: Vec<(String, &'static str)>,
     /// The headings (setups, GNSS, other points) that have rows under them.
     pub groups: Vec<Node>,
+    /// The geoid grid the heights were recomputed with, by name.
+    pub geoid_grid: Option<String>,
 }
 
 impl JobTree {
@@ -211,7 +214,18 @@ pub fn build(job: &SurveyJob, obs: &Observations) -> JobTree {
 
 /// [`build`], showing the job's `edits`.
 pub fn build_with(job: &SurveyJob, obs: &Observations, edits: &Edits) -> JobTree {
-    let checked = check(job, obs);
+    build_full(job, obs, edits, None)
+}
+
+/// [`build_with`], recomputed with geoid grid `geoid` (see
+/// [`crate::reduce::check_with`]).
+pub fn build_full(
+    job: &SurveyJob,
+    obs: &Observations,
+    edits: &Edits,
+    geoid: Option<&GeoidGrid>,
+) -> JobTree {
+    let checked = check_with(job, obs, geoid);
     let residuals: HashMap<&str, &Residual> = checked
         .residuals
         .iter()
@@ -508,6 +522,7 @@ pub fn build_with(job: &SurveyJob, obs: &Observations, edits: &Edits) -> JobTree
         checked: checked.residuals.len(),
         not_checked: checked.not_checked,
         groups,
+        geoid_grid: geoid_in_use(cs, geoid).map(|g| g.name.clone()),
     }
 }
 

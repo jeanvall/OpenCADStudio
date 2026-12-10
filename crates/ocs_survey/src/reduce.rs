@@ -14,10 +14,16 @@
 //! antenna height is taken off along the pole, tilted by the pole's
 //! attitude when the receiver compensated tilt (yaw about up, then pitch,
 //! then roll); the ground point is projected to the grid. Its elevation
-//! needs a geoid model (a later stage), so it is checked as an ellipsoidal
-//! height.
+//! is its ellipsoidal height less the geoid separation there, when the job
+//! has a geoid model and its grid is given ([`check_with`]); without one
+//! it is checked as an ellipsoidal height.
+//!
+//! The separation at a total station's station (for the sea-level factor)
+//! comes from the geoid grid too when there is one; else from the
+//! station's own ellipsoidal height and elevation, else the job's mean.
 
 use crate::geodesy::{enu_axes, TransverseMercator, GRS80};
+use crate::geoid::GeoidGrid;
 use crate::model::SurveyJob;
 use crate::observations::{
     GnssVector, Grid, Measurement, Observations, Projection, TotalStationShot,
@@ -76,7 +82,16 @@ pub fn reduce_shot(
     station: Known,
     model: &GridModel,
 ) -> Option<Grid> {
-    reduce_shot_with(obs, shot, station, model, Tweak::default())
+    reduce_shot_with(obs, shot, station, model, Tweak::default(), None)
+}
+
+/// The grid `geoid` when the job's heights come from a geoid model alone
+/// (no inclined plane of a site calibration over it).
+pub fn geoid_in_use<'a>(
+    cs: &crate::observations::CoordinateSystem,
+    geoid: Option<&'a GeoidGrid>,
+) -> Option<&'a GeoidGrid> {
+    geoid.filter(|_| cs.vertical_adjustment.as_deref() == Some("GeoidModel"))
 }
 
 /// [`reduce_shot`] with the target height `target_height` in place of the
@@ -87,6 +102,7 @@ fn reduce_shot_with(
     station: Known,
     model: &GridModel,
     tweak: Tweak,
+    geoid: Option<&GeoidGrid>,
 ) -> Option<Grid> {
     let setup = obs.stations.get(shot.station_id.as_deref()?)?;
     let orientation = obs.orientations.get(shot.orientation_id.as_deref()?)?;
@@ -136,9 +152,14 @@ fn reduce_shot_with(
     // The horizontal distance at the mean ellipsoidal height of the line,
     // reduced to the ellipsoid, then to the grid.
     let sea_level = mercator.is_some_and(|(p, ..)| p.sea_level_correction);
+    // The separation at the station: from the geoid grid when there is one.
+    let separation = geoid
+        .zip(mercator)
+        .and_then(|(g, (_, _, lat, lon))| g.separation(lat, lon))
+        .unwrap_or(station.separation);
     let ellipsoidal = match (station.elevation, sea_level) {
         (Some(z), true) => {
-            let h = z + station.separation + (instrument_height + rise - target_height) / 2.0;
+            let h = z + separation + (instrument_height + rise - target_height) / 2.0;
             level * radius / (radius + h)
         }
         _ => level,
@@ -251,9 +272,9 @@ pub struct Residual {
     pub gnss: bool,
     pub d_east: f64,
     pub d_north: f64,
-    /// Elevation difference (total station) or ellipsoidal height
-    /// difference against the point's reduction (GNSS, when this record is
-    /// the one the point was reduced from).
+    /// Elevation difference. For GNSS without a geoid grid: the
+    /// ellipsoidal height difference against the point's reduction (when
+    /// this record is the one the point was reduced from).
     pub d_up: Option<f64>,
 }
 
@@ -379,8 +400,8 @@ pub fn with_tweak(
     let computed = o.computed?;
     let moved = GridModel::of(&obs.coordinate_system).and_then(|model| {
         let station = station_of(job, obs, shot, typical_separation(job))?;
-        let before = reduce_shot_with(obs, shot, station, &model, Tweak::default())?;
-        let after = reduce_shot_with(obs, shot, station, &model, tweak)?;
+        let before = reduce_shot_with(obs, shot, station, &model, Tweak::default(), None)?;
+        let after = reduce_shot_with(obs, shot, station, &model, tweak, None)?;
         Some(Grid {
             east: computed.east + after.east - before.east,
             north: computed.north + after.north - before.north,
@@ -407,6 +428,14 @@ pub fn with_tweak(
 }
 
 pub fn check(job: &SurveyJob, obs: &Observations) -> Check {
+    check_with(job, obs, None)
+}
+
+/// [`check`] with geoid grid `geoid`, used when the job's heights come
+/// from its geoid model: the stations' separations come from it, and a
+/// GNSS point is checked on its elevation.
+pub fn check_with(job: &SurveyJob, obs: &Observations, geoid: Option<&GeoidGrid>) -> Check {
+    let geoid = geoid_in_use(&obs.coordinate_system, geoid);
     let mut out = Check::default();
     let cs = &obs.coordinate_system;
     let Some(model) = GridModel::of(cs) else {
@@ -435,7 +464,7 @@ pub fn check(job: &SurveyJob, obs: &Observations) -> Check {
                         .push((o.record_id.clone(), "its station is not a reduced point"));
                     continue;
                 };
-                match reduce_shot(obs, shot, known, &model) {
+                match reduce_shot_with(obs, shot, known, &model, Tweak::default(), geoid) {
                     Some(g) => out.residuals.push(Residual {
                         record_id: o.record_id.clone(),
                         point: o.point.clone(),
@@ -471,9 +500,15 @@ pub fn check(job: &SurveyJob, obs: &Observations) -> Check {
                         gnss: true,
                         d_east: g.east - computed.east,
                         d_north: g.north - computed.north,
-                        d_up: reduced
-                            .and_then(|p| p.geodetic?.height)
-                            .map(|h| g.ellipsoidal_height - h),
+                        d_up: match geoid {
+                            Some(grid) => grid
+                                .separation(g.latitude, g.longitude)
+                                .zip(computed.elevation)
+                                .map(|(n, z)| g.ellipsoidal_height - n - z),
+                            None => reduced
+                                .and_then(|p| p.geodetic?.height)
+                                .map(|h| g.ellipsoidal_height - h),
+                        },
                     });
                 }
                 None => out.not_checked.push((

@@ -9,11 +9,13 @@
 //! ([`jobxml::read`]); stage 2a its raw observations
 //! ([`jobxml::read_observations`]), their reduction ([`reduce`]), the raw
 //! data tree a panel shows ([`tree`]) and the edits kept beside the
-//! controller file ([`edits`]). The least squares adjustment and its
+//! controller file ([`edits`]); stage 2b the geoid grids the heights are
+//! recomputed with ([`geoid`]). The least squares adjustment and its
 //! report come in later stages.
 
 pub mod edits;
 pub mod geodesy;
+pub mod geoid;
 pub mod jobxml;
 pub mod model;
 pub mod observations;
