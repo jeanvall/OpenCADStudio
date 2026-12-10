@@ -774,6 +774,7 @@ impl OpenCADStudio {
                         self.palettes.survey_data.open = true;
                         self.dock_open_at_default(id);
                     }
+                    PanelId::TotalStationEditor => self.open_ts_editor(),
                     PanelId::CommandHistory => {
                         self.panels_shown.show_command_history = true;
                         self.sync_command_history_panel();
@@ -892,6 +893,10 @@ impl OpenCADStudio {
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = false,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = false,
             PanelId::SurveyData => self.palettes.survey_data.open = false,
+            PanelId::TotalStationEditor => {
+                self.palettes.survey_data.editor.open = false;
+                self.palettes.survey_data.editor.typed.clear();
+            }
             PanelId::CommandHistory => {
                 self.panels_shown.show_command_history = false;
                 self.save_config();
@@ -1039,6 +1044,7 @@ impl OpenCADStudio {
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open,
             PanelId::SurveyData => self.palettes.survey_data.open,
+            PanelId::TotalStationEditor => self.palettes.survey_data.editor.open,
             PanelId::CommandHistory => self.panels_shown.show_command_history,
             PanelId::GraphicAttributes => self.panels_shown.show_graphic_attributes,
             PanelId::Plugin(num) => {

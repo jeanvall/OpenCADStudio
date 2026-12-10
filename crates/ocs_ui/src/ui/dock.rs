@@ -210,13 +210,15 @@ pub enum PanelId {
     ParcelLayoutParameters,
     /// The raw data of a controller job (SURVEYDATA).
     SurveyData,
+    /// The Survey Data panel's Total Station Editor.
+    TotalStationEditor,
     /// Dynamic plugin dockable side panel / palette (identified by unique numeric ID).
     Plugin(u32),
 }
 
 impl PanelId {
     /// Every panel, in the order the pallet menu lists them.
-    pub const ALL: [PanelId; 26] = [
+    pub const ALL: [PanelId; 27] = [
         PanelId::Properties,
         PanelId::GraphicAttributes,
         PanelId::BlockPalette,
@@ -243,6 +245,7 @@ impl PanelId {
         PanelId::ParcelLayoutTools,
         PanelId::ParcelLayoutParameters,
         PanelId::SurveyData,
+        PanelId::TotalStationEditor,
     ];
 
     /// Localized-friendly display name used by the collapsed/edge chrome.
@@ -274,6 +277,7 @@ impl PanelId {
             PanelId::ParcelLayoutTools => "Parcel Layout Tools",
             PanelId::ParcelLayoutParameters => "Parcel Layout Parameters",
             PanelId::SurveyData => "Survey Data",
+            PanelId::TotalStationEditor => "Total Station Editor",
             PanelId::Plugin(_) => "Plugin",
         }
     }
@@ -311,6 +315,7 @@ impl PanelId {
             PanelId::ParcelLayoutTools => include_bytes!("../../../../assets/icons/civil/parcel.svg"),
             PanelId::ParcelLayoutParameters => include_bytes!("../../../../assets/icons/civil/parcel/subeditor.svg"),
             PanelId::SurveyData => include_bytes!("../../../../assets/icons/civil/surveyfigure.svg"),
+            PanelId::TotalStationEditor => include_bytes!("../../../../assets/icons/civil/points/slopedist.svg"),
             PanelId::Plugin(_) => crate::ui::icons::PLUGIN_PANEL,
         }
     }
@@ -344,6 +349,7 @@ impl PanelId {
             PanelId::ParcelLayoutTools => 640.0,
             PanelId::ParcelLayoutParameters => 300.0,
             PanelId::SurveyData => 380.0,
+            PanelId::TotalStationEditor => 1100.0,
             PanelId::Plugin(_) => 280.0,
         }
     }

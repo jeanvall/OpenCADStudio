@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::edits::Edits;
 use crate::model::{PointSource, SurveyJob};
 use crate::observations::{Measurement, Observation, Observations, TotalStationShot};
-use crate::reduce::{check, with_target_height, Residual};
+use crate::reduce::{check, with_tweak, Residual, Tweak};
 
 /// What a row stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,33 +235,52 @@ pub fn build_with(job: &SurveyJob, obs: &Observations, edits: &Edits) -> JobTree
                 .as_deref()
                 .and_then(|t| obs.targets.get(t))
                 .map(|t| t.height);
-            if let Some(&height) = edits.target_heights.get(&o.record_id) {
-                n.edited = true;
+            let target = s.target_id.as_deref().and_then(|t| obs.targets.get(t));
+            let tweak = Tweak::of(edits, &o.record_id, s.station_id.as_deref());
+            if let Some(height) = tweak.target_height {
                 n.fields.push((
                     "Target height (field)".into(),
                     n.target_height.map_or("-".into(), |h| format!("{h:.4}")),
                 ));
                 n.fields
                     .push(("Target height (edited)".into(), format!("{height:.4}")));
-                if let Some(g) = with_target_height(job, obs, &o.record_id, height) {
+                n.detail = n.detail.replace(
+                    &format!("HT {:.3}", target.map_or(0.0, |t| t.height)),
+                    &format!("HT {height:.3} (edited)"),
+                );
+                n.target_height = Some(height);
+            } else if let Some(h) = n.target_height {
+                n.fields.push(("Target height".into(), format!("{h:.4}")));
+            }
+            if let Some(c) = tweak.prism_constant {
+                n.fields.push((
+                    "Prism constant (edited)".into(),
+                    format!("{:+.1} mm", c * 1000.0),
+                ));
+                n.detail = n.detail.replace(
+                    &format!(
+                        "PC {:+.1} mm",
+                        target.map_or(0.0, |t| t.prism_constant) * 1000.0
+                    ),
+                    &format!("PC {:+.1} mm (edited)", c * 1000.0),
+                );
+            }
+            if let Some(h) = tweak.instrument_height {
+                n.fields
+                    .push(("Instrument height (edited)".into(), format!("{h:.4}")));
+            }
+            if !tweak.is_none() {
+                n.edited = true;
+                if let Some(g) = with_tweak(job, obs, &o.record_id, tweak) {
+                    n.fields.push((
+                        "E, N with the edit".into(),
+                        format!("{:.4}, {:.4}", g.east, g.north),
+                    ));
                     if let Some(z) = g.elevation {
                         n.fields
                             .push(("Elevation with the edit".into(), format!("{z:.4}")));
                     }
                 }
-                n.target_height = Some(height);
-                n.detail = n.detail.replace(
-                    &format!(
-                        "HT {:.3}",
-                        s.target_id
-                            .as_deref()
-                            .and_then(|t| obs.targets.get(t))
-                            .map_or(0.0, |t| t.height)
-                    ),
-                    &format!("HT {height:.3} (edited)"),
-                );
-            } else if let Some(h) = n.target_height {
-                n.fields.push(("Target height".into(), format!("{h:.4}")));
             }
             if s.mean_of.is_some() {
                 n.kind = NodeKind::MeanShot;
@@ -292,7 +311,13 @@ pub fn build_with(job: &SurveyJob, obs: &Observations, edits: &Edits) -> JobTree
             .iter()
             .filter(|o| matches!(&o.measurement, Measurement::TotalStation(s) if s.station_id.as_ref() == Some(id)))
             .collect();
-        let mut parts = vec![format!("HI {:.3}", station.instrument_height)];
+        let mut parts = vec![match edits.instrument_heights.get(id.as_str()) {
+            Some(h) => {
+                setup.edited = true;
+                format!("HI {h:.3} (edited)")
+            }
+            None => format!("HI {:.3}", station.instrument_height),
+        }];
         if (station.scale_factor - 1.0).abs() > 1e-12 {
             parts.push(format!("scale {:.8}", station.scale_factor));
         }

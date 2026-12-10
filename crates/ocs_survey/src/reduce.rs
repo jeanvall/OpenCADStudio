@@ -76,7 +76,7 @@ pub fn reduce_shot(
     station: Known,
     model: &GridModel,
 ) -> Option<Grid> {
-    reduce_shot_with(obs, shot, station, model, None)
+    reduce_shot_with(obs, shot, station, model, Tweak::default())
 }
 
 /// [`reduce_shot`] with the target height `target_height` in place of the
@@ -86,7 +86,7 @@ fn reduce_shot_with(
     shot: &TotalStationShot,
     station: Known,
     model: &GridModel,
-    height_override: Option<f64>,
+    tweak: Tweak,
 ) -> Option<Grid> {
     let setup = obs.stations.get(shot.station_id.as_deref()?)?;
     let orientation = obs.orientations.get(shot.orientation_id.as_deref()?)?;
@@ -95,7 +95,9 @@ fn reduce_shot_with(
         .as_deref()
         .and_then(|t| obs.targets.get(t))
         .map_or((0.0, 0.0), |t| (t.height, t.prism_constant));
-    let target_height = height_override.unwrap_or(target_height);
+    let target_height = tweak.target_height.unwrap_or(target_height);
+    let prism_constant = tweak.prism_constant.unwrap_or(prism_constant);
+    let instrument_height = tweak.instrument_height.unwrap_or(setup.instrument_height);
     let atmosphere = setup
         .atmosphere_id
         .as_deref()
@@ -130,13 +132,13 @@ fn reduce_shot_with(
     }
     let elevation = station
         .elevation
-        .map(|z| z + setup.instrument_height + rise - target_height);
+        .map(|z| z + instrument_height + rise - target_height);
     // The horizontal distance at the mean ellipsoidal height of the line,
     // reduced to the ellipsoid, then to the grid.
     let sea_level = mercator.is_some_and(|(p, ..)| p.sea_level_correction);
     let ellipsoidal = match (station.elevation, sea_level) {
         (Some(z), true) => {
-            let h = z + station.separation + (setup.instrument_height + rise - target_height) / 2.0;
+            let h = z + station.separation + (instrument_height + rise - target_height) / 2.0;
             level * radius / (radius + h)
         }
         _ => level,
@@ -318,30 +320,67 @@ fn typical_separation(job: &SurveyJob) -> f64 {
     }
 }
 
-/// The coordinates total station record `record_id` gets with the target
-/// height `height`: the controller's own coordinates moved by the change
-/// the new height makes. Where the job's grid cannot be recomputed (a site
-/// calibration) the elevation alone moves, by the change of height.
+/// Values of a shot other than the ones measured: what an edit changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tweak {
+    pub target_height: Option<f64>,
+    pub prism_constant: Option<f64>,
+    pub instrument_height: Option<f64>,
+}
+
+impl Tweak {
+    /// The edits of `edits` that change shot record `record_id` of setup
+    /// `station_id`.
+    pub fn of(edits: &crate::edits::Edits, record_id: &str, station_id: Option<&str>) -> Self {
+        Self {
+            target_height: edits.target_heights.get(record_id).copied(),
+            prism_constant: edits.prism_constants.get(record_id).copied(),
+            instrument_height: station_id.and_then(|s| edits.instrument_heights.get(s).copied()),
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The coordinates total station record `record_id` gets with another
+/// target height: see [`with_tweak`].
 pub fn with_target_height(
     job: &SurveyJob,
     obs: &Observations,
     record_id: &str,
     height: f64,
 ) -> Option<Grid> {
+    let tweak = Tweak {
+        target_height: Some(height),
+        ..Tweak::default()
+    };
+    with_tweak(job, obs, record_id, tweak)
+}
+
+/// The coordinates total station record `record_id` gets with the values
+/// of `tweak` in place of the ones measured: the controller's own
+/// coordinates moved by the change the new values make to the reduction.
+/// Where the grid cannot be recomputed (a site calibration), only the
+/// elevation moves: by the change of instrument height, of target height,
+/// and of the prism constant's rise along the line of sight. None for a
+/// record that is not a total station shot or has no coordinates.
+pub fn with_tweak(
+    job: &SurveyJob,
+    obs: &Observations,
+    record_id: &str,
+    tweak: Tweak,
+) -> Option<Grid> {
     let o = obs.observations.iter().find(|o| o.record_id == record_id)?;
     let Measurement::TotalStation(shot) = &o.measurement else {
         return None;
     };
     let computed = o.computed?;
-    let old = shot
-        .target_id
-        .as_deref()
-        .and_then(|t| obs.targets.get(t))
-        .map_or(0.0, |t| t.height);
     let moved = GridModel::of(&obs.coordinate_system).and_then(|model| {
         let station = station_of(job, obs, shot, typical_separation(job))?;
-        let before = reduce_shot_with(obs, shot, station, &model, Some(old))?;
-        let after = reduce_shot_with(obs, shot, station, &model, Some(height))?;
+        let before = reduce_shot_with(obs, shot, station, &model, Tweak::default())?;
+        let after = reduce_shot_with(obs, shot, station, &model, tweak)?;
         Some(Grid {
             east: computed.east + after.east - before.east,
             north: computed.north + after.north - before.north,
@@ -351,9 +390,19 @@ pub fn with_target_height(
                 .map(|(z, (a, b))| z + a - b),
         })
     });
-    Some(moved.unwrap_or(Grid {
-        elevation: computed.elevation.map(|z| z + old - height),
-        ..computed
+    Some(moved.unwrap_or_else(|| {
+        let target = shot.target_id.as_deref().and_then(|t| obs.targets.get(t));
+        let setup = shot.station_id.as_deref().and_then(|s| obs.stations.get(s));
+        let (th, pc) = target.map_or((0.0, 0.0), |t| (t.height, t.prism_constant));
+        let ih = setup.map_or(0.0, |s| s.instrument_height);
+        let rise = shot.vertical_circle.to_radians().cos();
+        let dz = tweak.instrument_height.map_or(0.0, |h| h - ih)
+            - tweak.target_height.map_or(0.0, |h| h - th)
+            + tweak.prism_constant.map_or(0.0, |c| (c - pc) * rise);
+        Grid {
+            elevation: computed.elevation.map(|z| z + dz),
+            ..computed
+        }
     }))
 }
 

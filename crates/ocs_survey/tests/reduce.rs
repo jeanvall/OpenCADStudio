@@ -172,3 +172,38 @@ fn a_new_target_height_moves_the_shot_down_by_the_change() {
     assert!((g.elevation.unwrap() - (14.155165684604496 - 0.2)).abs() < 1e-9);
     assert_eq!((g.east, g.north), (501303.39075964986, 6969561.585699232));
 }
+
+#[test]
+fn a_new_instrument_height_or_prism_constant_moves_the_shot_by_the_change() {
+    use ocs_survey::reduce::{with_tweak, Tweak};
+    let job = read(TEXT).unwrap();
+    let obs = read_observations(TEXT).unwrap();
+    let (e0, n0, z0) = (501303.39075964986, 6969561.585699232, 14.155165684604496);
+    // T1 from setup STN1 (instrument 1.550): 1.650 puts it 0.100 higher.
+    let raised = Tweak {
+        instrument_height: Some(1.65),
+        ..Tweak::default()
+    };
+    let g = with_tweak(&job, &obs, "00000028", raised).unwrap();
+    assert!((g.elevation.unwrap() - (z0 + 0.1)).abs() < 1e-6);
+    assert!((g.east - e0).abs() < 1e-5 && (g.north - n0).abs() < 1e-5);
+    // T1 was shot at zenith 88° on azimuth about 45°: a prism constant
+    // 10 mm longer moves it 10 mm along the line of sight, so about
+    // 10 mm · sin 88° further out and 10 mm · cos 88° higher (the grid
+    // scale and the reduction to the ellipsoid change this by far less
+    // than 0.01 mm).
+    let stn = job.points.iter().find(|p| p.name == "STN1").unwrap();
+    let pc = obs.targets["00000025"].prism_constant;
+    let longer = Tweak {
+        prism_constant: Some(pc + 0.01),
+        ..Tweak::default()
+    };
+    let g = with_tweak(&job, &obs, "00000028", longer).unwrap();
+    let out = |e: f64, n: f64| (e - stn.east).hypot(n - stn.north);
+    let z = 88f64.to_radians();
+    assert!((out(g.east, g.north) - out(e0, n0) - 0.01 * z.sin()).abs() < 2e-5);
+    assert!((g.elevation.unwrap() - z0 - 0.01 * z.cos()).abs() < 1e-6);
+    // No edit: the controller's own coordinates.
+    let same = with_tweak(&job, &obs, "00000028", Tweak::default()).unwrap();
+    assert_eq!((same.east, same.north, same.elevation), (e0, n0, Some(z0)));
+}

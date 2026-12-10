@@ -9,6 +9,11 @@
 //! target height can be edited there. The edit goes to the job's edits
 //! file beside the controller file (which is never changed) and moves the
 //! point in the drawing. A double-click zooms to the point.
+//!
+//! The job's own row (the file) has the job's menu on a right-click:
+//! select its points in the drawing, the Total Station Editor, expand or
+//! collapse all, its properties, close it. Every other row has a short
+//! menu: expand or collapse, properties, zoom to and select the point.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -44,7 +49,14 @@ pub struct SurveyData {
     pub height_text: String,
     /// A note under the tree (an edit applied, a refusal).
     pub note: Option<String>,
+    /// The file's properties (name, folder, size, dates) and the job's.
+    pub file_info: Vec<(String, String)>,
+    /// The Total Station Editor.
+    pub editor: crate::ui::window::ts_editor::TsEditor,
 }
+
+/// The key of the job's own row.
+pub const JOB_ROW: &str = "job";
 
 impl SurveyData {
     /// Shows `job` read from `path`, folded to its setups and bases.
@@ -57,6 +69,8 @@ impl SurveyData {
     ) {
         let tree = ocs_survey::tree::build_with(&job, &observations, &edits);
         self.unfolded = tree.groups.iter().map(|g| g.key.clone()).collect();
+        self.unfolded.insert(JOB_ROW.into());
+        self.editor = Default::default();
         self.selected = None;
         self.height_text.clear();
         self.note = None;
@@ -94,6 +108,22 @@ pub enum SurveyDataMsg {
     HeightApply,
     /// Put the selected shot back to the target height measured.
     HeightRevert,
+    /// Fold open (true) or closed a row and every row under it; `None`:
+    /// the whole tree.
+    FoldAll(Option<String>, bool),
+    /// Select in the drawing the point of a row; `None`: every point of
+    /// the job (Select Members).
+    SelectPoints(Option<String>),
+    /// Open the Total Station Editor.
+    Editor,
+    /// A value typed in the Total Station Editor.
+    EditorInput(crate::ui::window::ts_editor::Cell, String),
+    /// Put the editor's values in the edits file and move the points.
+    EditorOk,
+    /// Close the editor, its values left out.
+    EditorCancel,
+    /// Take the job out of the panel (the file and the drawing stay).
+    CloseJob,
 }
 
 fn msg(m: SurveyDataMsg) -> Message {
@@ -195,6 +225,7 @@ fn rows<'a>(
                 worst.is_none_or(|w| w < FLAG_AT) || n.deleted,
             ));
         }
+        let has_point = n.at.is_some();
         let pressable = !n.kind.is_heading();
         if pressable {
             r = r
@@ -203,15 +234,137 @@ fn rows<'a>(
         } else {
             r = r.on_press(msg(SurveyDataMsg::Toggle(n.key.clone())));
         }
+        let row = r
+            .selected(state.selected.as_deref() == Some(n.key.as_str()))
+            .muted(n.deleted)
+            .view();
+        let (key, folds, editor) = (
+            n.key.clone(),
+            !n.children.is_empty(),
+            matches!(
+                n.kind,
+                NodeKind::Setups
+                    | NodeKind::Setup
+                    | NodeKind::Shot
+                    | NodeKind::MeanShot
+                    | NodeKind::BacksightShot
+            ),
+        );
         out.push(
-            r.selected(state.selected.as_deref() == Some(n.key.as_str()))
-                .muted(n.deleted)
-                .view(),
+            iced_aw::ContextMenu::new(row, move || {
+                row_menu(&key, folds, open, pressable, has_point, editor)
+            })
+            .into(),
         );
         if open {
             rows(&n.children, state, depth + 1, out);
         }
     }
+}
+
+/// The short menu of a tree row.
+fn row_menu(
+    key: &str,
+    folds: bool,
+    open: bool,
+    pressable: bool,
+    has_point: bool,
+    editor: bool,
+) -> Element<'static, Message> {
+    use crate::ui::kit::menu::Item;
+    let key = key.to_string();
+    let mut items = Vec::new();
+    if folds {
+        items.push(if open {
+            Item::new(
+                crate::t!("Collapse").into_owned(),
+                msg(SurveyDataMsg::FoldAll(Some(key.clone()), false)),
+            )
+        } else {
+            Item::new(
+                crate::t!("Expand").into_owned(),
+                msg(SurveyDataMsg::FoldAll(Some(key.clone()), true)),
+            )
+        });
+    }
+    if has_point {
+        items.push(Item::new(
+            crate::t!("Zoom to").into_owned(),
+            msg(SurveyDataMsg::Zoom(key.clone())),
+        ));
+        items.push(Item::new(
+            crate::t!("Select point").into_owned(),
+            msg(SurveyDataMsg::SelectPoints(Some(key.clone()))),
+        ));
+    }
+    if editor {
+        items.push(Item::new(
+            crate::t!("Total Station Editor").into_owned(),
+            msg(SurveyDataMsg::Editor),
+        ));
+    }
+    if pressable {
+        if !items.is_empty() {
+            items.push(Item::Separator);
+        }
+        items.push(Item::new(
+            crate::t!("Properties").into_owned(),
+            msg(SurveyDataMsg::Select(key)),
+        ));
+    }
+    crate::ui::kit::menu::view(items)
+}
+
+/// The job's menu, on its own row.
+fn job_menu() -> Element<'static, Message> {
+    use crate::ui::kit::menu::Item;
+    crate::ui::kit::menu::view(vec![
+        Item::new(
+            crate::t!("Select Members").into_owned(),
+            msg(SurveyDataMsg::SelectPoints(None)),
+        ),
+        Item::new(
+            crate::t!("Total Station Editor").into_owned(),
+            msg(SurveyDataMsg::Editor),
+        ),
+        Item::Separator,
+        Item::new(
+            crate::t!("Expand all").into_owned(),
+            msg(SurveyDataMsg::FoldAll(None, true)),
+        ),
+        Item::new(
+            crate::t!("Collapse all").into_owned(),
+            msg(SurveyDataMsg::FoldAll(None, false)),
+        ),
+        Item::Separator,
+        Item::new(
+            crate::t!("Properties").into_owned(),
+            msg(SurveyDataMsg::Select(JOB_ROW.into())),
+        ),
+        Item::new(
+            crate::t!("Close job").into_owned(),
+            msg(SurveyDataMsg::CloseJob),
+        ),
+    ])
+}
+
+/// The file's properties, on the job's row.
+fn job_details<'a>(state: &'a SurveyData) -> Element<'a, Message> {
+    let name = state
+        .path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let mut lines: Vec<Element<'a, Message>> = vec![kit::form::section(name)];
+    for (name, value) in &state.file_info {
+        lines.push(kit::row_view(
+            kit::name_text(name.clone()),
+            kit::value_text(value.clone(), false),
+            false,
+            None,
+        ));
+    }
+    kit::scroll_area(column(lines).spacing(2))
 }
 
 /// The raw values of the selected row, with the target height box.
@@ -333,11 +486,28 @@ pub fn view<'a>(
         head = head.push(kit::value_text(note.clone(), false));
     }
     let mut lines = Vec::new();
-    rows(&tree.groups, state, 0, &mut lines);
+    // The job's own row, the file, over everything.
+    let job_open = state.unfolded.contains(JOB_ROW);
+    let file = state
+        .path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map_or(tree.name.clone(), |n| n.to_string_lossy().into_owned());
+    let job_row = kit::tree_row(file)
+        .fold(job_open, msg(SurveyDataMsg::Toggle(JOB_ROW.into())))
+        .on_press(msg(SurveyDataMsg::Select(JOB_ROW.into())))
+        .selected(state.selected.as_deref() == Some(JOB_ROW))
+        .view();
+    lines.push(iced_aw::ContextMenu::new(job_row, job_menu).into());
+    if job_open {
+        rows(&tree.groups, state, 1, &mut lines);
+    }
     let tree_view = container(kit::scroll_area(column(lines))).height(Length::FillPortion(3));
     let mut body = column![kit::band(head), tree_view];
     if let Some(n) = state.selected_node() {
         body = body.push(container(details(state, n)).height(Length::FillPortion(2)));
+    } else if state.selected.as_deref() == Some(JOB_ROW) {
+        body = body.push(container(job_details(state)).height(Length::FillPortion(2)));
     }
     kit::palette(title_bar, body, width)
 }
@@ -370,6 +540,7 @@ mod tests {
         };
         // Three headings open: one setup, one base, three keyed-in points.
         assert_eq!(count(&s), 3 + 1 + 1 + 3);
+        // The view adds the job's own row over them.
         s.unfolded.insert("s00000024".into());
         // The setup: its backsight and four shot rows.
         assert_eq!(count(&s), 8 + 4);

@@ -2,20 +2,24 @@
 //! a field book tree (#4613). `SURVEYDATA <file>` opens a JobXML file in
 //! it; with no file it shows the job open, or asks for one.
 //!
-//! The controller file is only read. A target height edited in the panel
-//! goes to the job's edits file beside it (`<file>.edits`) and, when the
-//! shot is the one the point was reduced from, moves that COGO point in
-//! the drawing as one undo step.
+//! The controller file is only read. A target height edited in the panel,
+//! or the instrument heights, target heights and prism constants of the
+//! Total Station Editor, go to the job's edits file beside it
+//! (`<file>.edits`) and move the COGO points reduced from the shots they
+//! change, all as one undo step.
 
 use document::classes::civil as c3d;
 use document::types::Vector3;
 use iced::Task;
 use ocs_survey::edits::{edits_path, Edits};
+use ocs_survey::observations::{Grid, Measurement};
+use ocs_survey::reduce::{with_tweak, Tweak};
 
 use crate::app::{Message, OpenCADStudio};
 use crate::command::CadCommand;
 use crate::ui::dock::PanelId;
-use crate::ui::window::survey_data::SurveyDataMsg;
+use crate::ui::window::survey_data::{SurveyDataMsg, JOB_ROW};
+use crate::ui::window::ts_editor::{self, Cell};
 
 /// Half the width of the window a zoom to a point shows (metres).
 const ZOOM_HALF: f64 = 15.0;
@@ -103,9 +107,13 @@ impl OpenCADStudio {
             },
             Err(_) => Edits::default(),
         };
-        self.palettes
-            .survey_data
-            .show_job(path, job, observations, edits);
+        let info = file_info(&path, &job, &observations, &edits);
+        let state = &mut self.palettes.survey_data;
+        state.show_job(path, job, observations, edits);
+        state.file_info = info;
+        if self.dock_panel_visible(PanelId::TotalStationEditor) {
+            let _ = self.dock_set_open(PanelId::TotalStationEditor, false);
+        }
         true
     }
 
@@ -154,57 +162,251 @@ impl OpenCADStudio {
                 }
             }
             SurveyDataMsg::HeightRevert => self.edit_target_height(None),
+            SurveyDataMsg::FoldAll(key, open) => {
+                let mut keys = Vec::new();
+                if let Some(tree) = &state.tree {
+                    match &key {
+                        Some(k) => {
+                            if let Some(n) = tree.find(k) {
+                                folders(n, &mut keys);
+                            }
+                        }
+                        None => {
+                            keys.push(JOB_ROW.to_string());
+                            tree.groups.iter().for_each(|g| folders(g, &mut keys));
+                        }
+                    }
+                }
+                for k in keys {
+                    if open {
+                        state.unfolded.insert(k);
+                    } else if key.is_some() || k != JOB_ROW {
+                        state.unfolded.remove(&k);
+                    }
+                }
+            }
+            SurveyDataMsg::SelectPoints(key) => self.select_survey_points(key.as_deref()),
+            SurveyDataMsg::Editor => {
+                return self.dock_set_open(PanelId::TotalStationEditor, true);
+            }
+            SurveyDataMsg::EditorInput(cell, text) => {
+                state.editor.note = None;
+                state.editor.typed.insert(cell, text);
+            }
+            SurveyDataMsg::EditorOk => return self.ts_editor_ok(),
+            SurveyDataMsg::EditorCancel => {
+                return self.dock_set_open(PanelId::TotalStationEditor, false);
+            }
+            SurveyDataMsg::CloseJob => {
+                let open = state.open;
+                *state = Default::default();
+                state.open = open;
+                return self.dock_set_open(PanelId::TotalStationEditor, false);
+            }
         }
         Task::none()
     }
 
-    /// Sets (or, with `None`, takes back) the target height of the selected
-    /// shot and of the faces under it, writes the edits file, and moves the
-    /// point the shot was reduced to.
-    fn edit_target_height(&mut self, height: Option<f64>) {
-        let i = self.active_tab;
+    /// Opens the Total Station Editor over the foot of the drawing the first
+    /// time, as wide as its table; after that wherever it was left.
+    pub(in crate::app) fn open_ts_editor(&mut self) {
         let state = &mut self.palettes.survey_data;
-        let Some(node) = state.selected_node() else {
+        state.editor.open = true;
+        state.editor.typed.clear();
+        state.editor.note = None;
+        let id = PanelId::TotalStationEditor;
+        if !self.dock_ui.dock.is_placed(id) {
+            let (ww, wh) = self.dock_workspace_size();
+            let w = (ts_editor::CONTENT_WIDTH + 40.0).min(ww - 16.0);
+            let h = 420.0_f32.min(wh * 0.6);
+            self.dock_ui.dock.float(crate::ui::dock::FloatPanel::new(
+                id,
+                8.0,
+                (wh - h - 8.0).max(0.0),
+                w,
+                h,
+            ));
+        }
+        self.dock_ui.dock.raise_float(id);
+        self.dock_reveal(id);
+    }
+
+    /// OK of the Total Station Editor: every value typed goes in the edits
+    /// file (a value back at the one measured takes its edit out); a mean's
+    /// target height and prism constant go to its faces too, unless typed
+    /// for them. Then the points move, as one undo step.
+    fn ts_editor_ok(&mut self) -> Task<Message> {
+        let state = &mut self.palettes.survey_data;
+        let (Some(obs), Some(tree)) = (&state.observations, &state.tree) else {
+            return Task::none();
+        };
+        let typed = state.editor.typed.clone();
+        let mut values: Vec<(Cell, f64)> = Vec::new();
+        for (cell, text) in &typed {
+            match ts_editor::parse(text, cell) {
+                Some(v) => values.push((cell.clone(), v)),
+                None => {
+                    state.editor.note =
+                        Some(crate::tf!("Not a number: {}", text.trim()).into_owned());
+                    return Task::none();
+                }
+            }
+        }
+        // A mean's faces take its values.
+        let mut faces: Vec<(Cell, f64)> = Vec::new();
+        for (cell, v) in &values {
+            let (Cell::TargetHeight(r) | Cell::PrismConstant(r)) = cell else {
+                continue;
+            };
+            let Some(mean) = tree
+                .find(&format!("r{r}m"))
+                .or_else(|| tree.find(&format!("r{r}p")))
+            else {
+                continue;
+            };
+            for c in mean.children.iter().filter_map(|c| c.record_id.clone()) {
+                let face = match cell {
+                    Cell::TargetHeight(_) => Cell::TargetHeight(c),
+                    _ => Cell::PrismConstant(c),
+                };
+                if !typed.contains_key(&face) {
+                    faces.push((face, *v));
+                }
+            }
+        }
+        let mut edits = state.edits.clone();
+        for (cell, v) in values.into_iter().chain(faces) {
+            let same = ts_editor::measured(obs, &cell).is_some_and(|m| (m - v).abs() < 1e-9);
+            let (map, key) = match &cell {
+                Cell::InstrumentHeight(k) => (&mut edits.instrument_heights, k),
+                Cell::TargetHeight(k) => (&mut edits.target_heights, k),
+                Cell::PrismConstant(k) => (&mut edits.prism_constants, k),
+            };
+            if same {
+                map.remove(key);
+            } else {
+                map.insert(key.clone(), v);
+            }
+        }
+        if edits == state.edits {
+            return self.dock_set_open(PanelId::TotalStationEditor, false);
+        }
+        match self.apply_survey_edits(edits) {
+            Ok(moves) => {
+                let head = crate::t!("Total Station Editor values saved.").into_owned();
+                self.palettes.survey_data.note = Some(format!("{head} {moves}"));
+                self.dock_set_open(PanelId::TotalStationEditor, false)
+            }
+            Err(e) => {
+                self.palettes.survey_data.editor.note = Some(e);
+                Task::none()
+            }
+        }
+    }
+
+    /// Selects in the drawing the point of row `key`, or with `None` every
+    /// point of the job.
+    fn select_survey_points(&mut self, key: Option<&str>) {
+        let i = self.active_tab;
+        let state = &self.palettes.survey_data;
+        let (Some(job), Some(obs)) = (&state.job, &state.observations) else {
             return;
         };
-        let mut records: Vec<String> = node.record_id.iter().cloned().collect();
-        records.extend(node.children.iter().filter_map(|c| c.record_id.clone()));
+        // Each point by name, with where it may stand: where the
+        // controller put it and where an edit moved it.
+        let mut wanted: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
+        match key {
+            Some(k) => {
+                let Some(n) = state.tree.as_ref().and_then(|t| t.find(k)) else {
+                    return;
+                };
+                let mut at: Vec<[f64; 2]> = n.at.iter().map(|&(e, n)| [e, n]).collect();
+                if let Some(g) = n
+                    .record_id
+                    .as_deref()
+                    .and_then(|r| edited_grid(job, obs, &state.edits, r))
+                {
+                    at.push([g.east, g.north]);
+                }
+                wanted.push((n.name.clone(), at));
+            }
+            None => {
+                for p in &job.points {
+                    let mut at = vec![[p.east, p.north]];
+                    if let Some(g) = p
+                        .record_id
+                        .as_deref()
+                        .and_then(|r| edited_grid(job, obs, &state.edits, r))
+                    {
+                        at.push([g.east, g.north]);
+                    }
+                    wanted.push((p.name.clone(), at));
+                }
+            }
+        }
+        let doc = &self.tabs[i].scene.session.document;
+        let points = c3d::cogo_points(doc);
+        let mut handles = Vec::new();
+        for (name, at) in &wanted {
+            if let Some(p) = points.iter().find(|p| named(p, name) && near_any(p, at)) {
+                if let Some(h) = super::point_tools::cogo_point_entity(doc, p.number) {
+                    if !handles.contains(&h) {
+                        handles.push(h);
+                    }
+                }
+            }
+        }
+        let scene = &mut self.tabs[i].scene;
+        scene.session.deselect_all();
+        for h in &handles {
+            scene.select_entity(*h, false);
+        }
+        let note = crate::tf!(
+            "{} of {} points selected in the drawing.",
+            handles.len(),
+            wanted.len()
+        )
+        .into_owned();
+        self.palettes.survey_data.note = Some(note);
+    }
+
+    /// Puts `edits` in the job's edits file (or takes the file away when
+    /// there is none), shows them in the tree, and moves every drawing
+    /// point reduced from a shot whose values they change, as one undo
+    /// step. What moved, as a note; the reason when the file cannot be
+    /// written (nothing then changes).
+    fn apply_survey_edits(&mut self, edits: Edits) -> Result<String, String> {
+        let i = self.active_tab;
+        let state = &mut self.palettes.survey_data;
         let (Some(path), Some(job), Some(obs)) = (
             state.path.clone(),
             state.job.as_ref(),
             state.observations.as_ref(),
         ) else {
-            return;
+            return Err(crate::t!("No job open").into_owned());
         };
-        // The drawing point to move: the job's point reduced from one of
-        // these records, found in the drawing by name and position.
-        let reduced = job
-            .points
-            .iter()
-            .find(|p| p.record_id.as_ref().is_some_and(|r| records.contains(r)));
-        let target = reduced.and_then(|p| {
-            let record = p.record_id.as_deref()?;
-            let moved = match height {
-                Some(h) => ocs_survey::reduce::with_target_height(job, obs, record, h)?,
-                None => ocs_survey::observations::Grid {
-                    east: p.east,
-                    north: p.north,
-                    elevation: p.elevation,
-                },
+        // The points whose shot the change touches: from where they stand
+        // now (with the old edits, or as the controller put them) to where
+        // the new edits put them.
+        let mut moves: Vec<(String, Vec<[f64; 2]>, Grid)> = Vec::new();
+        for p in &job.points {
+            let Some(record) = p.record_id.as_deref() else {
+                continue;
             };
-            Some((
-                p.name.clone(),
-                [p.east, p.north, p.elevation.unwrap_or(c3d::NO_ELEVATION)],
-                moved,
-            ))
-        });
-
-        let mut edits = state.edits.clone();
-        for r in &records {
-            match height {
-                Some(h) => edits.target_heights.insert(r.clone(), h),
-                None => edits.target_heights.remove(r),
+            let station = station_of_record(obs, record);
+            let old = Tweak::of(&state.edits, record, station);
+            let new = Tweak::of(&edits, record, station);
+            if old == new {
+                continue;
+            }
+            let Some(to) = with_tweak(job, obs, record, new) else {
+                continue;
             };
+            let mut from = vec![[p.east, p.north]];
+            if let Some(g) = with_tweak(job, obs, record, old) {
+                from.push([g.east, g.north]);
+            }
+            moves.push((p.name.clone(), from, to));
         }
         let file_name = path
             .file_name()
@@ -219,67 +421,102 @@ impl OpenCADStudio {
             std::fs::write(&edits_file, edits.to_text(&file_name))
         };
         if let Err(e) = written {
-            state.note = Some(crate::tf!("Unable to write the edits file: {}", e).into_owned());
-            return;
+            return Err(crate::tf!("Unable to write the edits file: {}", e).into_owned());
         }
         state.edits = edits;
         state.rebuild();
+        let info = file_info(
+            &path,
+            state.job.as_ref().unwrap_or(&Default::default()),
+            state.observations.as_ref().unwrap_or(&Default::default()),
+            &state.edits,
+        );
+        self.palettes.survey_data.file_info = info;
 
-        let mut note = match height {
+        if moves.is_empty() {
+            return Ok(
+                crate::t!("The drawing has no point reduced from these shots.").into_owned(),
+            );
+        }
+        let mut snapshot = false;
+        let mut moved = Vec::new();
+        let mut missing = Vec::new();
+        for (name, from, to) in &moves {
+            match self.move_survey_point(i, name, from, to, &mut snapshot) {
+                Some(_) => moved.push((name, to.elevation)),
+                None => missing.push(name.as_str()),
+            }
+        }
+        let mut note = match moved.as_slice() {
+            [] => String::new(),
+            [(name, Some(z))] => {
+                crate::tf!("Point {} elevation {}.", name, format!("{z:.3}")).into_owned()
+            }
+            _ => crate::tf!("{} points moved.", moved.len()).into_owned(),
+        };
+        if !missing.is_empty() {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&crate::tf!("Not in the drawing: {}.", missing.join(", ")));
+        }
+        Ok(note)
+    }
+
+    /// Sets (or, with `None`, takes back) the target height of the selected
+    /// shot and of the faces under it, and moves the point the shot was
+    /// reduced to.
+    fn edit_target_height(&mut self, height: Option<f64>) {
+        let state = &mut self.palettes.survey_data;
+        let Some(node) = state.selected_node() else {
+            return;
+        };
+        let mut records: Vec<String> = node.record_id.iter().cloned().collect();
+        records.extend(node.children.iter().filter_map(|c| c.record_id.clone()));
+        let mut edits = state.edits.clone();
+        for r in &records {
+            match height {
+                Some(h) => edits.target_heights.insert(r.clone(), h),
+                None => edits.target_heights.remove(r),
+            };
+        }
+        let head = match height {
             Some(h) => crate::tf!(
                 "Target height {} saved in {}.",
                 format!("{h:.3}"),
-                edits_file.display()
+                state
+                    .path
+                    .as_deref()
+                    .map(edits_path)
+                    .unwrap_or_default()
+                    .display()
             )
             .into_owned(),
             None => crate::t!("Target height back to the one measured.").into_owned(),
         };
-        if let Some((name, was, moved)) = target {
-            match self.move_survey_point(i, &name, was, &moved) {
-                Some(true) => note.push(' '),
-                Some(false) => {}
-                None => {
-                    note.push(' ');
-                    note.push_str(&crate::tf!("Point {} is not in the drawing.", name));
-                }
-            }
-            if let Some(z) = moved.elevation {
-                note.push_str(&crate::tf!(
-                    "Point {} elevation {}.",
-                    name,
-                    format!("{z:.3}")
-                ));
-            }
-        } else {
-            note.push(' ');
-            note.push_str(&crate::t!(
-                "The drawing has no point reduced from this shot."
-            ));
-        }
+        let note = match self.apply_survey_edits(edits) {
+            Ok(moves) => format!("{head} {moves}"),
+            Err(e) => e,
+        };
         self.palettes.survey_data.note = Some(note);
     }
 
     /// Moves the COGO point named `name` (or numbered so) that stands at
-    /// `was` to `to`, as one undo step. `Some(true)` moved, `Some(false)`
+    /// one of `from` to `to`; the first point moved takes the undo
+    /// snapshot. `Some(true)` moved, `Some(false)`
     /// already there, `None` no such point in the drawing.
     fn move_survey_point(
         &mut self,
         i: usize,
         name: &str,
-        was: [f64; 3],
-        to: &ocs_survey::observations::Grid,
+        from: &[[f64; 2]],
+        to: &Grid,
+        snapshot: &mut bool,
     ) -> Option<bool> {
         let doc = &self.tabs[i].scene.session.document;
-        let near = |p: &c3d::CogoPoint| {
-            (p.position.x - was[0]).abs() < 0.002 && (p.position.y - was[1]).abs() < 0.002
-        };
-        let point = c3d::cogo_points(doc).into_iter().find(|p| {
-            let named = match &p.name {
-                Some(n) => n.eq_ignore_ascii_case(name),
-                None => p.number.to_string() == name,
-            };
-            named && near(p)
-        })?;
+        let point = c3d::cogo_points(doc)
+            .into_iter()
+            .find(|p| named(p, name) && near_any(p, from))?;
         let at = Vector3::new(to.east, to.north, to.elevation.unwrap_or(c3d::NO_ELEVATION));
         if (point.position.z - at.z).abs() < 1e-9
             && (point.position.x - at.x).abs() < 1e-9
@@ -288,7 +525,11 @@ impl OpenCADStudio {
             return Some(false);
         }
         let handle = super::point_tools::cogo_point_entity(doc, point.number)?;
-        self.push_undo_snapshot(i, "SURVEYDATA");
+        // One undo step for all the points one change moves.
+        if !*snapshot {
+            self.push_undo_snapshot(i, "SURVEYDATA");
+            *snapshot = true;
+        }
         let scene = &mut self.tabs[i].scene;
         match c3d::set_cogo_point(
             &mut scene.session.document,
@@ -308,6 +549,140 @@ impl OpenCADStudio {
             }
         }
     }
+}
+
+/// The drawing point is the one named `name` (or numbered so).
+fn named(p: &c3d::CogoPoint, name: &str) -> bool {
+    match &p.name {
+        Some(n) => n.eq_ignore_ascii_case(name),
+        None => p.number.to_string() == name,
+    }
+}
+
+/// The drawing point stands within 2 mm of one of `at`.
+fn near_any(p: &c3d::CogoPoint, at: &[[f64; 2]]) -> bool {
+    at.iter()
+        .any(|a| (p.position.x - a[0]).abs() < 0.002 && (p.position.y - a[1]).abs() < 0.002)
+}
+
+/// The setup record of total station record `record`.
+fn station_of_record<'a>(
+    obs: &'a ocs_survey::observations::Observations,
+    record: &str,
+) -> Option<&'a str> {
+    obs.observations
+        .iter()
+        .find(|o| o.record_id == record)
+        .and_then(|o| match &o.measurement {
+            Measurement::TotalStation(s) => s.station_id.as_deref(),
+            _ => None,
+        })
+}
+
+/// Where the edits put the point of record `record`, when they change it.
+fn edited_grid(
+    job: &ocs_survey::SurveyJob,
+    obs: &ocs_survey::observations::Observations,
+    edits: &Edits,
+    record: &str,
+) -> Option<Grid> {
+    let tweak = Tweak::of(edits, record, station_of_record(obs, record));
+    (!tweak.is_none())
+        .then(|| with_tweak(job, obs, record, tweak))
+        .flatten()
+}
+
+/// The keys of `n` and of every row under it that folds.
+fn folders(n: &ocs_survey::tree::Node, out: &mut Vec<String>) {
+    if !n.children.is_empty() {
+        out.push(n.key.clone());
+        n.children.iter().for_each(|c| folders(c, out));
+    }
+}
+
+/// The properties of controller file `path` and of its job.
+fn file_info(
+    path: &std::path::Path,
+    job: &ocs_survey::SurveyJob,
+    obs: &ocs_survey::observations::Observations,
+    edits: &Edits,
+) -> Vec<(String, String)> {
+    let mut f = vec![(
+        crate::t!("File name").into_owned(),
+        path.file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+    )];
+    if let Some(dir) = path.parent() {
+        f.push((crate::t!("Folder").into_owned(), dir.display().to_string()));
+    }
+    f.push((crate::t!("File type").into_owned(), "Trimble JobXML".into()));
+    if let Ok(m) = std::fs::metadata(path) {
+        f.push((
+            crate::t!("Size").into_owned(),
+            format!("{} KB", m.len().div_ceil(1024)),
+        ));
+        if let Some(t) = m.modified().ok().and_then(utc_text) {
+            f.push((crate::t!("Modified (UTC)").into_owned(), t));
+        }
+    }
+    if let Some(name) = &job.name {
+        f.push((crate::t!("Job").into_owned(), name.clone()));
+    }
+    let cs = &obs.coordinate_system;
+    let system: Vec<&str> = [&cs.system, &cs.zone, &cs.geoid]
+        .into_iter()
+        .filter_map(|v| v.as_deref())
+        .collect();
+    if !system.is_empty() {
+        f.push((
+            crate::t!("Coordinate system").into_owned(),
+            system.join(", "),
+        ));
+    }
+    f.push((
+        crate::t!("Points").into_owned(),
+        job.points.len().to_string(),
+    ));
+    f.push((
+        crate::t!("Station setups").into_owned(),
+        obs.stations.len().to_string(),
+    ));
+    f.push((
+        crate::t!("Observations").into_owned(),
+        obs.observations.len().to_string(),
+    ));
+    let count =
+        edits.target_heights.len() + edits.prism_constants.len() + edits.instrument_heights.len();
+    f.push((
+        crate::t!("Edits file").into_owned(),
+        if count == 0 {
+            crate::t!("none").into_owned()
+        } else {
+            crate::tf!("{} edits in {}", count, edits_path(path).display()).into_owned()
+        },
+    ));
+    f
+}
+
+/// A file time as `yyyy-mm-dd hh:mm` in UTC.
+fn utc_text(t: std::time::SystemTime) -> Option<String> {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60
+    ))
 }
 
 inventory::submit!(crate::app::commands::AppCommandMatch {
@@ -426,6 +801,98 @@ mod tests {
             app.palettes.survey_data.note.as_deref(),
             Some("Not a target height: x")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_total_station_editor_moves_every_point_of_a_setup_as_one_undo_step() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let dir = std::env::temp_dir().join(format!("ocs_tseditor_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("synthetic.jxl");
+        let original = include_str!("../../../crates/ocs_survey/tests/data/synthetic_raw.jxl");
+        std::fs::write(&file, original).unwrap();
+        let edits_file = edits_path(&file);
+        let _ = std::fs::remove_file(&edits_file);
+        let i = app.active_tab;
+        let _ = app.update(Message::Command(format!(
+            "IMPORTJOBXML \"{}\"",
+            file.display()
+        )));
+        let send = |app: &mut OpenCADStudio, m: SurveyDataMsg| {
+            let _ = app.update(Message::SurveyData(m));
+        };
+        let z = |app: &OpenCADStudio, name: &str| elevation_of(app, i, name);
+        let (t1, t2) = (z(&app, "T1"), z(&app, "T2"));
+
+        // The job's menu: Select Members selects its points in the drawing.
+        send(&mut app, SurveyDataMsg::SelectPoints(None));
+        let selected = app.tabs[i].scene.session.selection_set.selected.len();
+        assert!(selected >= 4, "{selected} selected");
+        // Expand all opens every row that folds, Collapse all closes them
+        // but the job's own row.
+        send(&mut app, SurveyDataMsg::FoldAll(None, true));
+        assert!(app.palettes.survey_data.unfolded.contains("s00000024"));
+        send(&mut app, SurveyDataMsg::FoldAll(None, false));
+        let unfolded = &app.palettes.survey_data.unfolded;
+        assert!(unfolded.contains(JOB_ROW) && !unfolded.contains("s00000024"));
+
+        // The editor: the setup's instrument 0.100 higher, T1's prism
+        // constant typed as it is (no edit).
+        send(&mut app, SurveyDataMsg::Editor);
+        assert!(app.dock_panel_visible(PanelId::TotalStationEditor));
+        send(
+            &mut app,
+            SurveyDataMsg::EditorInput(Cell::InstrumentHeight("00000024".into()), "1.65".into()),
+        );
+        send(
+            &mut app,
+            SurveyDataMsg::EditorInput(Cell::PrismConstant("00000028".into()), "x".into()),
+        );
+        send(&mut app, SurveyDataMsg::EditorOk);
+        assert_eq!(
+            app.palettes.survey_data.editor.note.as_deref(),
+            Some("Not a number: x")
+        );
+        let pc = app
+            .palettes
+            .survey_data
+            .observations
+            .as_ref()
+            .unwrap()
+            .targets["00000025"]
+            .prism_constant;
+        send(
+            &mut app,
+            SurveyDataMsg::EditorInput(
+                Cell::PrismConstant("00000028".into()),
+                format!("{:.1}", pc * 1000.0),
+            ),
+        );
+        send(&mut app, SurveyDataMsg::EditorOk);
+        assert!(!app.dock_panel_visible(PanelId::TotalStationEditor));
+        assert!((z(&app, "T1") - (t1 + 0.1)).abs() < 1e-6);
+        assert!((z(&app, "T2") - (t2 + 0.1)).abs() < 1e-6);
+        let text = std::fs::read_to_string(&edits_file).unwrap();
+        assert!(
+            text.ends_with("instrument-height 00000024 1.6500\n"),
+            "{text}"
+        );
+        assert!(!text.contains("prism-constant"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let tree = app.palettes.survey_data.tree.as_ref().unwrap();
+        assert!(tree.find("s00000024").is_some_and(|n| n.edited));
+
+        // One undo puts both points back.
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
+        assert!((z(&app, "T1") - t1).abs() < 1e-9);
+        assert!((z(&app, "T2") - t2).abs() < 1e-9);
+
+        // Close job empties the panel; the drawing keeps its points.
+        send(&mut app, SurveyDataMsg::CloseJob);
+        assert!(app.palettes.survey_data.tree.is_none());
+        assert!((z(&app, "T1") - t1).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
