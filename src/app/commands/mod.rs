@@ -93,6 +93,7 @@ pub(crate) use log_file::{
 mod anno_scale_prompt;
 mod surface_list;
 mod import_jobxml;
+mod survey_data;
 mod import_points;
 mod process_linework;
 pub(super) mod point_tools;

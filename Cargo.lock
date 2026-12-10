@@ -5245,6 +5245,7 @@ dependencies = [
  "ocs_plugin_api",
  "ocs_render",
  "ocs_session",
+ "ocs_survey",
  "opencaddocument",
  "opencadgraph",
  "resvg",

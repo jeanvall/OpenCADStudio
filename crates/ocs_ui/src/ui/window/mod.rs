@@ -31,6 +31,7 @@ pub mod files_palette;
 pub mod date_field;
 pub mod browser;
 pub mod count_palette;
+pub mod survey_data;
 pub mod cui_transfer;
 pub mod design_center;
 pub mod dim_inspect_dialog;

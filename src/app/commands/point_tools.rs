@@ -799,7 +799,7 @@ fn arch_entity(e: &document::EntityType) -> Option<&document::classes::arch::Arc
 }
 
 /// The COGO point entity with number `n`.
-fn cogo_point_entity(doc: &document::Document, n: u32) -> Option<Handle> {
+pub(in crate::app) fn cogo_point_entity(doc: &document::Document, n: u32) -> Option<Handle> {
     doc.entities().find(|e| arch_entity(e).and_then(|a| a.cogo_point_number()) == Some(n)).map(|e| e.common().handle)
 }
 

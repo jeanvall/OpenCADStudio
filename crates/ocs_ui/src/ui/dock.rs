@@ -208,13 +208,15 @@ pub enum PanelId {
     ParcelLayoutTools,
     /// The layout tools' Sub-entity Editor (Parcel Layout Parameters).
     ParcelLayoutParameters,
+    /// The raw data of a controller job (SURVEYDATA).
+    SurveyData,
     /// Dynamic plugin dockable side panel / palette (identified by unique numeric ID).
     Plugin(u32),
 }
 
 impl PanelId {
     /// Every panel, in the order the pallet menu lists them.
-    pub const ALL: [PanelId; 25] = [
+    pub const ALL: [PanelId; 26] = [
         PanelId::Properties,
         PanelId::GraphicAttributes,
         PanelId::BlockPalette,
@@ -240,6 +242,7 @@ impl PanelId {
         PanelId::TraverseEditor,
         PanelId::ParcelLayoutTools,
         PanelId::ParcelLayoutParameters,
+        PanelId::SurveyData,
     ];
 
     /// Localized-friendly display name used by the collapsed/edge chrome.
@@ -270,6 +273,7 @@ impl PanelId {
             PanelId::TraverseEditor => "Traverse Editor",
             PanelId::ParcelLayoutTools => "Parcel Layout Tools",
             PanelId::ParcelLayoutParameters => "Parcel Layout Parameters",
+            PanelId::SurveyData => "Survey Data",
             PanelId::Plugin(_) => "Plugin",
         }
     }
@@ -306,6 +310,7 @@ impl PanelId {
             PanelId::TraverseEditor => include_bytes!("../../../../assets/icons/civil/traverse/editor.svg"),
             PanelId::ParcelLayoutTools => include_bytes!("../../../../assets/icons/civil/parcel.svg"),
             PanelId::ParcelLayoutParameters => include_bytes!("../../../../assets/icons/civil/parcel/subeditor.svg"),
+            PanelId::SurveyData => include_bytes!("../../../../assets/icons/civil/surveyfigure.svg"),
             PanelId::Plugin(_) => crate::ui::icons::PLUGIN_PANEL,
         }
     }
@@ -338,6 +343,7 @@ impl PanelId {
             PanelId::TraverseEditor => 1240.0,
             PanelId::ParcelLayoutTools => 640.0,
             PanelId::ParcelLayoutParameters => 300.0,
+            PanelId::SurveyData => 380.0,
             PanelId::Plugin(_) => 280.0,
         }
     }

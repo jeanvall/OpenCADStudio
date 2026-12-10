@@ -983,6 +983,8 @@ pub(crate) struct Palettes {
     /// Point Cloud Manager palette (POINTCLOUDMANAGER).
     pub(crate) pc_manager: crate::ui::window::pc_manager::PcManager,
     pub(crate) count_palette: crate::ui::window::count_palette::CountPalette,
+    /// The Survey Data panel (SURVEYDATA).
+    pub(crate) survey_data: crate::ui::window::survey_data::SurveyData,
     /// The Geometry Cleanup palette (GEOMETRYCLEANUPOPEN).
     pub(crate) geometry_cleanup: crate::ui::window::geometry_cleanup::GeometryCleanupPalette,
     /// The Selection Sets palette (NAMEDSELOPEN).
@@ -2845,6 +2847,7 @@ impl OpenCADStudio {
                 authoring_palette_tab: Default::default(),
                 pc_manager: Default::default(),
                 count_palette: Default::default(),
+                survey_data: Default::default(),
                 geometry_cleanup: Default::default(),
                 named_selections: Default::default(),
                 bricscad_visibility: Default::default(),

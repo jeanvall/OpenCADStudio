@@ -173,6 +173,8 @@ impl OpenCADStudio {
                 job.skipped.join(", ")
             ));
         }
+        // The job's raw data goes to the Survey Data panel (SURVEYDATA).
+        self.load_survey_data(path);
     }
 }
 

@@ -768,6 +768,12 @@ impl OpenCADStudio {
                     PanelId::TraverseEditor => self.palettes.traverse.open = true,
                     PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = true,
                     PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = true,
+                    // Docked on the right the first time; after that it
+                    // opens wherever it was left.
+                    PanelId::SurveyData => {
+                        self.palettes.survey_data.open = true;
+                        self.dock_open_at_default(id);
+                    }
                     PanelId::CommandHistory => {
                         self.panels_shown.show_command_history = true;
                         self.sync_command_history_panel();
@@ -885,6 +891,7 @@ impl OpenCADStudio {
             PanelId::TraverseEditor => self.palettes.traverse.open = false,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = false,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = false,
+            PanelId::SurveyData => self.palettes.survey_data.open = false,
             PanelId::CommandHistory => {
                 self.panels_shown.show_command_history = false;
                 self.save_config();
@@ -1031,6 +1038,7 @@ impl OpenCADStudio {
             PanelId::TraverseEditor => self.palettes.traverse.open,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open,
+            PanelId::SurveyData => self.palettes.survey_data.open,
             PanelId::CommandHistory => self.panels_shown.show_command_history,
             PanelId::GraphicAttributes => self.panels_shown.show_graphic_attributes,
             PanelId::Plugin(num) => {

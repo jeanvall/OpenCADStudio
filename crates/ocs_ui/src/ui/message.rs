@@ -376,6 +376,8 @@ pub enum Message {
     GeometryCleanup(crate::ui::window::geometry_cleanup::GeometryCleanupMsg),
     /// The Selection Sets palette (NAMEDSELOPEN).
     NamedSelections(crate::ui::window::named_selections::NamedSelectionsMsg),
+    /// The Survey Data panel (SURVEYDATA).
+    SurveyData(crate::ui::window::survey_data::SurveyDataMsg),
     /// The Visibility States palette of a BricsCAD parametric block.
     BricscadVisibility(crate::ui::window::bricscad_visibility::VisMsg),
     /// The Files palette.

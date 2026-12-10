@@ -137,6 +137,7 @@ impl OpenCADStudio {
             Message::Count(message) => self.on_count(message),
             Message::GeometryCleanup(message) => self.on_geometry_cleanup(message),
             Message::NamedSelections(message) => self.on_named_selections(message),
+            Message::SurveyData(message) => self.on_survey_data(message),
             Message::BricscadVisibility(message) => self.on_bricscad_visibility(message),
             Message::FilesPalette(message) => self.on_files_palette(message),
             Message::Laywalk(message) => self.on_layer_walk(message),
